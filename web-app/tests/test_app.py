@@ -31,3 +31,10 @@ def test_config_override():
 def test_no_config_uses_defaults():
     """Without a config, the app is not in testing mode."""
     assert create_app().config["TESTING"] is False
+
+
+def test_history_page_loads(client):
+    """The history page renders; its sessions come from the browser."""
+    response = client.get("/history")
+    assert response.status_code == 200
+    assert b"<html" in response.data

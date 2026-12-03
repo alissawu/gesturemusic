@@ -66,6 +66,7 @@ def test_not_json(client):
         {"scale": "lydian"},
         {"image": "not base64!"},
         {"chord_hand": "Middle"},
+        {"image": ""},
     ],
 )
 def test_bad_input(client, overrides):
@@ -85,14 +86,14 @@ def test_bad_image(client, monkeypatch):
     assert response.get_json()["error"] == "couldn't decode the image"
 
 
-def test_no_hands(client, show, db):
-    """With no hands in frame nothing plays and nothing is saved."""
+def test_no_hands(client, show):
+    """With no hands in frame nothing plays."""
     show(None)
     data = post_frame(client).get_json()
     assert data["hand_found"] is False
     assert data["fingers"] is None
     assert data["left"] == {"degree": None, "chord": None, "notes": [], "stable": False}
-    assert db.events.count_documents({}) == 0
+    assert data["dropouts"] == 0
 
 
 def test_right_hand_is_ignored(client, show):
@@ -111,8 +112,8 @@ def test_pose_must_be_held(client, show):
     assert data["left"]["degree"] is None
 
 
-def test_held_pose_plays_and_saves_event(client, clock, show, db):
-    """Holding a pose plays its chord and saves one event."""
+def test_held_pose_plays(client, clock, show):
+    """Holding a pose plays its chord."""
     data = hold(client, clock, show, EM)
     assert data["left"] == {
         "degree": 3,
@@ -120,31 +121,17 @@ def test_held_pose_plays_and_saves_event(client, clock, show, db):
         "notes": ["E4", "G4", "B4"],
         "stable": True,
     }
-    event = db.events.find_one()
-    assert event["session_id"] == "s1"
-    assert event["hand"] == "left"
-    assert (event["type"], event["degree"], event["name"]) == ("chord", 3, "Em")
-    assert event["notes"] == ["E4", "G4", "B4"]
 
 
-def test_same_chord_saves_once(client, clock, show, db):
-    """Holding the same chord doesn't save an event every frame."""
-    hold(client, clock, show, EM)
-    clock.advance(500)
-    post_frame(client)
-    assert db.events.count_documents({}) == 1
-
-
-def test_fist_saves_stop(client, clock, show, db):
-    """A held fist silences the chord and saves a stop."""
+def test_fist_silences(client, clock, show):
+    """A held fist silences the chord."""
     hold(client, clock, show, EM)
     data = hold(client, clock, show, FIST)
     assert data["left"]["degree"] is None
     assert data["left"]["stable"] is True
-    assert [e["type"] for e in db.events.find()] == ["chord", "stop"]
 
 
-def test_hand_gone_too_long_goes_silent(client, clock, show, db):
+def test_hand_gone_too_long_goes_silent(client, clock, show):
     """If the hand leaves for longer than the dropout window, the music stops."""
     hold(client, clock, show, EM)
     show(None)
@@ -152,21 +139,33 @@ def test_hand_gone_too_long_goes_silent(client, clock, show, db):
     clock.advance(400)
     data = post_frame(client).get_json()
     assert data["left"]["degree"] is None
-    assert db.events.find_one({"type": "stop"}) is not None
 
 
-def test_session_stop_returns_dropouts(client, clock, show, db):
-    """A brief tracking dropout is counted and returned when the session stops."""
+def brief_dropout(client, clock, show):
+    """Hold a chord, lose the hand for 100 ms, then get it back."""
     hold(client, clock, show, EM)
     show(None)
     clock.advance(100)
     post_frame(client)
     show(EM)
     clock.advance(100)
-    post_frame(client)
+    return post_frame(client).get_json()
+
+
+def test_frames_report_dropouts(client, clock, show):
+    """A brief tracking dropout is counted in every frame's response."""
+    data = brief_dropout(client, clock, show)
+    assert data["dropouts"] == 1
+    assert data["left"]["chord"] == "Em"
+
+
+def test_session_stop_returns_dropouts(client, clock, show):
+    """Stopping returns the dropout count and forgets the session."""
+    brief_dropout(client, clock, show)
     response = client.post("/session/stop", json={"session_id": "s1"})
     assert response.get_json() == {"dropouts": 1}
-    assert [e["type"] for e in db.events.find()] == ["chord", "stop"]
+    again = client.post("/session/stop", json={"session_id": "s1"})
+    assert again.get_json() == {"dropouts": 0}
 
 
 def test_stop_unknown_session(client):
@@ -175,12 +174,33 @@ def test_stop_unknown_session(client):
     assert response.get_json() == {"dropouts": 0}
 
 
-def test_stop_before_any_chord_saves_nothing(client, show, db):
-    """No stop event if nothing ever played."""
-    show(None)
-    post_frame(client)
-    client.post("/session/stop", json={"session_id": "s1"})
-    assert db.events.count_documents({}) == 0
+@pytest.mark.parametrize("body", [{}, {"session_id": ""}, {"session_id": 7}])
+def test_stop_needs_session_id(client, body):
+    """A stop without a usable session_id is rejected."""
+    assert client.post("/session/stop", json=body).status_code == 400
+
+
+def test_session_id_too_long(client):
+    """Session ids are capped so a client can't fill memory with huge keys."""
+    assert post_frame(client, session_id="x" * 65).status_code == 400
+
+
+def test_idle_sessions_are_forgotten(client, clock, show):
+    """A session with no frames for a while is dropped and starts fresh."""
+    hold(client, clock, show, EM)
+    clock.advance(app_module.SESSION_IDLE_MS + 1)
+    post_frame(client, session_id="s2")
+    data = post_frame(client).get_json()
+    assert data["left"]["degree"] is None
+
+
+def test_active_sessions_are_kept(client, clock, show):
+    """A session still sending frames keeps its chord."""
+    hold(client, clock, show, EM)
+    clock.advance(app_module.SESSION_IDLE_MS - 1)
+    post_frame(client, session_id="s2")
+    data = post_frame(client).get_json()
+    assert data["left"]["chord"] == "Em"
 
 
 def test_sessions_are_separate(client, clock, show):
@@ -199,14 +219,8 @@ def test_minor_key(client, clock, show):
     assert data["left"]["chord"] == "Am"
 
 
-def test_get_db_uses_env(monkeypatch):
-    """The database name comes from MONGO_DBNAME."""
-    monkeypatch.setenv("MONGO_DBNAME", "piano_test")
-    assert app_module.get_db().name == "piano_test"
-
-
-def test_create_app_without_db():
-    """Without a db passed in, the app sets up its own (pymongo connects lazily)."""
+def test_create_app_with_real_clock():
+    """Without a clock passed in, the app uses the real one."""
     assert app_module.create_app().name == "app"
 
 

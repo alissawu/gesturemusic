@@ -109,14 +109,27 @@
 
   time, #elapsed { font-variant-numeric: tabular-nums; }
   .timeline li {
-    display: grid;
-    grid-template-columns: 48px 1fr;
     padding: 9px 8px;
     border-top: 1px solid var(--line);
   }
 
+  .timeline li:has(button) { padding: 0; }
+
   .timeline li.active { background: #fff; color: #000; }
   .timeline li.active time { color: inherit; }
+  .timeline button {
+    display: grid;
+    grid-template-columns: 48px 1fr;
+    width: 100%;
+    padding: 9px 8px;
+    border: 0;
+    background: none;
+    text-align: left;
+  }
+
+  .timeline .active button { color: #000; }
+
+  .note { color: var(--muted); margin-top: 32px; }
 
   @media (max-width: 620px) {
     nav { gap: 12px; padding-inline: 16px; }
@@ -124,6 +137,8 @@
     .layout { grid-template-columns: 1fr; gap: 24px; }
   }
 </style>
+  <script src="https://cdn.jsdelivr.net/npm/tone@15.1.22/build/Tone.js"></script>
+  <script type="module" src="{{ url_for('static', filename='js/history.js') }}"></script>
 </head>
 <body>
   <header>
@@ -136,41 +151,24 @@
 
   <main>
     <h1>Session history</h1>
-    {% if history_error %}
-      <p role="alert">Couldn’t load saved sessions. Refresh to try again.</p>
-    {% endif %}
-
-    {% if not history_error %}
-      <noscript>
-        <section class="panel">
-          <h2>Saved sessions (UTC)</h2>
-          <ul>
-            {% for session in sessions %}
-              <li><time datetime="{{ session.started_at }}">{{ session.date }}</time> · {{ session.key }}</li>
-            {% else %}
-              <li>No completed sessions yet.</li>
-            {% endfor %}
-          </ul>
-        </section>
-      </noscript>
-    {% endif %}
+    <noscript><p>The history lives in this browser tab, so it needs JavaScript.</p></noscript>
 
     <section id="empty" class="panel" hidden>
       <h2>No sessions yet</h2>
-      <p class="muted">Start a session to see your playing history here.</p>
+      <p class="muted">Sessions you play in this tab show up here.</p>
       <a class="button primary" href="{{ url_for('play') }}">Start playing</a>
     </section>
 
     <div id="history-content" hidden>
       <dl class="stats" aria-label="Session statistics">
-        <div class="panel"><dt>Average length</dt><dd id="average"></dd></div>
-        <div class="panel"><dt>Longest session</dt><dd id="longest"></dd></div>
-        <div class="panel"><dt>Most played chord</dt><dd id="favorite"></dd></div>
+        <div class="panel"><dt>Time played</dt><dd id="total"></dd></div>
+        <div class="panel"><dt>Most-held chord</dt><dd id="favorite"></dd></div>
+        <div class="panel"><dt>Melody notes</dt><dd id="melody-count"></dd></div>
       </dl>
 
       <div class="layout">
         <section class="panel">
-          <h2>Past sessions</h2>
+          <h2>Sessions</h2>
           <ul id="sessions"></ul>
         </section>
 
@@ -195,231 +193,12 @@
           <ol id="timeline" class="timeline"></ol>
         </section>
       </div>
+
+      <p class="note">
+        History is kept in this tab only. It's gone when you close the tab.
+        <button id="clear" type="button">Clear history</button>
+      </p>
     </div>
   </main>
-
-  <script id="history-data" type="application/json">{{ sessions | tojson }}</script>
-  <script type="module">
-    const sessions = JSON.parse(document.getElementById("history-data").textContent);
-
-    const byId = (id) => document.getElementById(id);
-    const playback = byId("playback");
-    const progress = byId("progress");
-    const timeline = byId("timeline");
-
-    let selected = sessions[0];
-    let position = 0;
-    let speed = 1;
-    let playing = false;
-    let frameId;
-    let lastTick = 0;
-    let activeEvent = -1;
-    let audioContext;
-    let voices = [];
-
-    function formatTime(seconds) {
-      const whole = Math.floor(seconds);
-      return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, "0")}`;
-    }
-
-    function showSessionTime(element, session) {
-      element.textContent = session.date || "Unknown date";
-      element.removeAttribute("datetime");
-      if (!session.started_at) return;
-
-      const date = new Date(session.started_at);
-      if (Number.isNaN(date.getTime())) return;
-
-      try {
-        element.dateTime = session.started_at;
-        element.textContent = new Intl.DateTimeFormat(undefined, {
-          month: "short",
-          day: "numeric",
-          year: "numeric",
-          hour: "2-digit",
-          minute: "2-digit",
-          hourCycle: "h23",
-          timeZoneName: "short",
-        }).format(date);
-      } catch {
-        element.removeAttribute("datetime");
-      }
-    }
-
-    function stopSound() {
-      for (const { oscillator, gain } of voices) {
-        const now = audioContext.currentTime;
-        gain.gain.cancelScheduledValues(now);
-        gain.gain.setTargetAtTime(0, now, 0.015);
-        oscillator.stop(now + 0.08);
-      }
-      voices = [];
-    }
-
-    function soundNotes(notes) {
-      stopSound();
-      for (const note of notes) {
-        const oscillator = audioContext.createOscillator();
-        const gain = audioContext.createGain();
-        const now = audioContext.currentTime;
-
-        oscillator.type = "triangle";
-        oscillator.frequency.value = 440 * 2 ** ((note - 69) / 12);
-        gain.gain.setValueAtTime(0, now);
-        gain.gain.linearRampToValueAtTime(0.045, now + 0.025);
-        gain.gain.exponentialRampToValueAtTime(0.012, now + 0.8);
-
-        oscillator.connect(gain).connect(audioContext.destination);
-        oscillator.onended = () => {
-          oscillator.disconnect();
-          gain.disconnect();
-        };
-        oscillator.start();
-        voices.push({ oscillator, gain });
-      }
-    }
-
-    function updateProgress() {
-      progress.value = position;
-      byId("elapsed").textContent =
-        `${formatTime(position)} / ${formatTime(selected.duration)}`;
-    }
-
-    function pause() {
-      playing = false;
-      cancelAnimationFrame(frameId);
-      stopSound();
-      playback.textContent = position >= selected.duration ? "Replay" : "Play replay";
-    }
-
-    function reset() {
-      pause();
-      position = 0;
-      activeEvent = -1;
-      playback.textContent = "Play replay";
-      timeline.querySelector(".active")?.classList.remove("active");
-      updateProgress();
-    }
-
-    function tick(now) {
-      position = Math.min(
-        selected.duration,
-        position + (now - lastTick) * speed / 1000,
-      );
-      lastTick = now;
-      updateProgress();
-
-      if (position >= selected.duration) {
-        pause();
-        return;
-      }
-
-      const nextEvent = selected.events.findLastIndex((event) => event.at <= position);
-      if (nextEvent !== activeEvent) {
-        timeline.children[activeEvent]?.classList.remove("active");
-        activeEvent = nextEvent;
-        timeline.children[activeEvent]?.classList.add("active");
-        soundNotes(selected.events[activeEvent]?.notes ?? []);
-      }
-
-      frameId = requestAnimationFrame(tick);
-    }
-
-    function showSession(session, button) {
-      pause();
-      selected = session;
-      progress.max = session.duration;
-      showSessionTime(byId("session-title"), session);
-      byId("session-meta").textContent =
-        `${session.key} · ${formatTime(session.duration)} · ${session.dropouts} tracking dropouts`;
-
-      timeline.replaceChildren(...session.events.map((event) => {
-        const row = document.createElement("li");
-        const time = document.createElement("time");
-        time.textContent = formatTime(event.at);
-        row.append(time, event.chord);
-        return row;
-      }));
-
-      for (const item of byId("sessions").querySelectorAll("button")) {
-        item.setAttribute("aria-pressed", String(item === button));
-      }
-      reset();
-    }
-
-    function showStats() {
-      const durations = sessions.map((session) => session.duration);
-      const total = durations.reduce((sum, duration) => sum + duration, 0);
-      byId("average").textContent = formatTime(Math.round(total / sessions.length));
-      byId("longest").textContent = formatTime(Math.max(...durations));
-
-      const counts = new Map();
-      for (const { events } of sessions) {
-        for (const { chord, notes } of events) {
-          if (notes.length) counts.set(chord, (counts.get(chord) ?? 0) + 1);
-        }
-      }
-      const [favorite] = [...counts].sort((a, b) => b[1] - a[1]);
-      byId("favorite").textContent = favorite?.[0] ?? "—";
-    }
-
-    function init() {
-      byId("empty").hidden = sessions.length > 0 || {{ history_error | tojson }};
-      byId("history-content").hidden = sessions.length === 0;
-      if (!sessions.length) return;
-
-      showStats();
-      for (const session of sessions) {
-        const row = document.createElement("li");
-        const button = document.createElement("button");
-        const time = document.createElement("time");
-        const meta = document.createElement("span");
-        button.type = "button";
-        button.className = "session";
-        showSessionTime(time, session);
-        meta.textContent = `${session.key} · ${formatTime(session.duration)}`;
-        button.append(time, meta);
-        button.addEventListener("click", () => showSession(session, button));
-        row.append(button);
-        byId("sessions").append(row);
-      }
-      showSession(sessions[0], byId("sessions").querySelector("button"));
-
-      playback.addEventListener("click", async () => {
-        if (playing) {
-          pause();
-          return;
-        }
-
-        playback.disabled = true;
-        byId("audio-error").textContent = "";
-        try {
-          audioContext ??= new AudioContext();
-          await audioContext.resume();
-          if (position >= selected.duration) reset();
-          timeline.children[activeEvent]?.classList.remove("active");
-          activeEvent = -1;
-          playing = true;
-          playback.textContent = "Pause";
-          lastTick = performance.now();
-          frameId = requestAnimationFrame(tick);
-        } catch {
-          byId("audio-error").textContent = "Audio couldn't start. Try pressing Play again.";
-        } finally {
-          playback.disabled = false;
-        }
-      });
-
-      byId("restart").addEventListener("click", reset);
-      byId("speed").addEventListener("change", (event) => {
-        speed = Number(event.target.value);
-      });
-      document.addEventListener("visibilitychange", () => {
-        if (document.hidden && playing) pause();
-      });
-    }
-
-    init();
-  </script>
 </body>
 </html>

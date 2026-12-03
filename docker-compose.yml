@@ -1,21 +1,6 @@
 services:
-  mongodb:
-    image: mongo:7
-    env_file: .env
-    volumes:
-      - mongo-data:/data/db
-    healthcheck:
-      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
-
   ml-client:
     build: ./machine-learning-client
-    env_file: .env
-    depends_on:
-      mongodb:
-        condition: service_healthy
     healthcheck:
       test:
         - CMD
@@ -29,14 +14,10 @@ services:
 
   web-app:
     build: ./web-app
-    env_file: .env
+    environment:
+      ML_CLIENT_URL: http://ml-client:5001
     ports:
       - "8000:5000"
     depends_on:
-      mongodb:
-        condition: service_healthy
       ml-client:
         condition: service_healthy
-
-volumes:
-  mongo-data:

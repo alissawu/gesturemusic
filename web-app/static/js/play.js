@@ -1,7 +1,8 @@
-// Play page: sends camera frames to the server and plays the chords that come
-// back. The next frame is only sent after the last reply arrives, so a slow
-// server can't build up a backlog.
+// Play page: sends camera frames to the server, plays the chords and melody
+// that come back, and records them for the History page. The next frame is only
+// sent after the last reply arrives, so a slow server can't build up a backlog.
 import { KEYS, chordFor, prettyName } from "./music.js";
+import { saveSession } from "./history-store.js";
 import { INSTRUMENTS, Piano } from "./piano.js";
 
 // must match POSES in machine-learning-client/logic.py
@@ -58,17 +59,10 @@ const bass = $("bass");
 const frameCanvas = document.createElement("canvas");
 
 let piano = null;
-let melody = null;
-let soundingNote = null;
 let stream = null;
-let sessionId = null;
-let playing = false;
+let session = null; // the session being played, recorded as it goes (see history-store.js)
 let soundingDegree = null;
 let sessionStartedAt = 0;
-let frameRequest = null;
-let stopPendingFor = null;
-let pagehideStopSentFor = null;
-let stopRequestSentFor = null;
 
 // ---------- setup
 
@@ -79,7 +73,7 @@ for (const [value, label] of Object.entries(INSTRUMENTS)) {
   instrumentSelect.add(new Option(label, value));
 }
 
-startButton.addEventListener("click", () => (playing ? stop() : start()));
+startButton.addEventListener("click", () => (session ? stop() : start()));
 $("settings-toggle").addEventListener("click", () => {
   $("settings").hidden = !$("settings").hidden;
 });
@@ -140,16 +134,37 @@ function setStatus(text, isError = false) {
 
 // ---------- server
 
-async function postJson(path, body, keepalive = false) {
+async function postJson(path, body) {
   const response = await fetch(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
-    keepalive,
   });
-  const data = await response.json();
+  let data = {};
+  try {
+    data = await response.json();
+  } catch {
+    // an error page that isn't JSON: fall back to the status below
+  }
   if (!response.ok) throw new Error(data.error || `${path} failed (${response.status})`);
   return data;
+}
+
+// lets the ML client drop the session's tracker. Fire and forget: it also
+// forgets idle sessions by itself, so a lost request does no harm.
+function sendStop(endedSessionId) {
+  const body = JSON.stringify({ session_id: endedSessionId });
+  const queued =
+    typeof navigator.sendBeacon === "function" &&
+    navigator.sendBeacon("/api/session/stop", new Blob([body], { type: "application/json" }));
+  if (!queued) {
+    fetch("/api/session/stop", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body,
+      keepalive: true,
+    }).catch(() => {});
+  }
 }
 
 // the current camera frame as a base64 JPEG (not mirrored)
@@ -168,41 +183,30 @@ async function start() {
     setStatus("Loading…");
     await Tone.start();
     if (!piano) piano = await Piano.create();
-
-    if (!melody) {
-      melody = new Tone.Synth({
-        oscillator: { type: "triangle" },
-        envelope: {
-          attack: 0.02,
-          decay: 0.2,
-          sustain: 0.5,
-          release: 0.2,
-        },
-      }).toDestination();
-
-  melody.volume.value = -12;
-}
-
     applySound();
 
     stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } });
     video.srcObject = stream;
     await video.play();
 
-    const data = await postJson("/api/session/start", {
+    session = {
+      id: crypto.randomUUID(),
+      startedAt: new Date().toISOString(),
       key: keySelect.value,
       scale: scaleSelect.value,
-    });
-    sessionId = data.session_id;
-    const startedSessionId = sessionId;
-
-    playing = true;
-    soundingDegree = null;
+      chordHand: chordHandSelect.value,
+      duration: 0,
+      dropouts: 0,
+      events: [],
+    };
     sessionStartedAt = performance.now();
+    soundingDegree = null;
     setPlaying(true);
-    setStatus(`Playing in ${prettyName(keySelect.value)} ${scaleSelect.value}. Chords with your ${chordHandName()} hand, pinch with the other for melody.`);
-    requestAnimationFrame(() => tick(startedSessionId));
+    setStatus(`Playing in ${prettyName(session.key)} ${session.scale}. Chords with your ${chordHandName()} hand, pinch with the other for melody.`);
+    const startedSession = session;
+    requestAnimationFrame(() => tick(startedSession));
   } catch (err) {
+    session = null;
     closeCamera();
     if (err.name === "NotAllowedError") {
       setStatus("Camera permission was blocked. Allow it and press Start again.", true);
@@ -213,57 +217,32 @@ async function start() {
   startButton.disabled = false;
 }
 
-function stopMelody() {
-  if (melody && soundingNote !== null) {
-    melody.triggerRelease(Tone.now());
-  }
-
-  soundingNote = null;
-}
-
-async function stop(errorMessage) {
-  const stoppingSessionId = sessionId;
-  if (!stoppingSessionId || stopPendingFor === stoppingSessionId) return;
-
-  stopPendingFor = stoppingSessionId;
-  playing = false;
-  piano.stop();
-  stopMelody();
+// ends the session, saves it to this tab's history and returns a status message
+function endSession() {
+  const ended = session;
+  session = null;
+  if (piano) piano.silence();
   soundingDegree = null;
   closeCamera();
   clearOverlay();
   setPlaying(false);
   renderChord(null);
   highlightLegend(null);
+  if (!ended) return null;
 
-  const seconds = Math.round((performance.now() - sessionStartedAt) / 1000);
+  sendStop(ended.id);
+  ended.duration = (performance.now() - sessionStartedAt) / 1000;
+  const seconds = Math.round(ended.duration);
+  if (!saveSession(ended)) return `Session over: ${seconds} s. It couldn't be saved to History.`;
+  return `Session over: ${seconds} s, saved to History. Press Start to play again.`;
+}
+
+function stop(errorMessage) {
+  const message = endSession();
   if (errorMessage) {
     setStatus(errorMessage, true);
-  } else {
-    setStatus(`Session over: ${seconds} s. Press Start to play again.`);
-  }
-
-  const inFlightFrame = frameRequest;
-  if (inFlightFrame) {
-    try {
-      await inFlightFrame;
-    } catch {
-      // A failed frame must not prevent session termination.
-    }
-  }
-
-  try {
-    if (pagehideStopSentFor !== stoppingSessionId) {
-      stopRequestSentFor = stoppingSessionId;
-      await postJson("/api/session/stop", { session_id: stoppingSessionId }, true);
-    }
-  } catch (err) {
-    if (sessionId === stoppingSessionId) {
-      setStatus(`Couldn't save the session: ${err.message}`, true);
-    }
-  } finally {
-    if (sessionId === stoppingSessionId) sessionId = null;
-    if (stopPendingFor === stoppingSessionId) stopPendingFor = null;
+  } else if (message) {
+    setStatus(message, message.includes("couldn't"));
   }
 }
 
@@ -273,54 +252,9 @@ function closeCamera() {
   video.srcObject = null;
 }
 
-function stopOnPageHide(activeSessionId) {
-  const body = JSON.stringify({ session_id: activeSessionId });
-  const payload = new Blob([body], { type: "application/json" });
-  let queued = false;
-
-  if (typeof navigator.sendBeacon === "function") {
-    try {
-      queued = navigator.sendBeacon("/api/session/stop", payload);
-    } catch (err) {
-      console.warn("Could not queue the session stop beacon.", err);
-    }
-  }
-
-  if (!queued) {
-    void fetch("/api/session/stop", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body,
-      keepalive: true,
-    }).catch((err) => {
-      console.warn("Could not send the session stop request during page exit.", err);
-    });
-  }
-}
-
+// leaving the page (or reloading) ends the session; it's still in History after
 window.addEventListener("pagehide", () => {
-  const leavingSessionId = sessionId;
-  const stopRequestAlreadySent = stopRequestSentFor === leavingSessionId;
-
-  playing = false;
-  if (piano) piano.stop();
-  stopMelody();
-  soundingDegree = null;
-  closeCamera();
-  setPlaying(false);
-  clearOverlay();
-  renderChord(null);
-  highlightLegend(null);
-
-  if (!leavingSessionId || pagehideStopSentFor === leavingSessionId) return;
-
-  pagehideStopSentFor = leavingSessionId;
-  sessionId = null;
-  setStatus("Session ended when leaving the page. Press Start to play again.");
-  if (!stopRequestAlreadySent) {
-    stopRequestSentFor = leavingSessionId;
-    stopOnPageHide(leavingSessionId);
-  }
+  endSession();
 });
 
 // key, scale and chord hand stay fixed during a session
@@ -335,60 +269,47 @@ function setPlaying(on) {
 
 // ---------- main loop
 
-async function tick(frameSessionId) {
-  if (!playing || sessionId !== frameSessionId) return;
-  let request;
+async function tick(frameSession) {
+  if (session !== frameSession) return;
   try {
-    request = postJson("/api/frame", {
-      session_id: frameSessionId,
+    const result = await postJson("/api/frame", {
+      session_id: frameSession.id,
       image: grabFrame(),
-      chord_hand: chordHandSelect.value,
+      key: frameSession.key,
+      scale: frameSession.scale,
+      chord_hand: frameSession.chordHand,
     });
-    frameRequest = request;
-    const result = await request;
-    if (!playing || sessionId !== frameSessionId) return;
+    if (session !== frameSession) return; // stopped while the frame was out
+    frameSession.dropouts = result.dropouts ?? frameSession.dropouts;
     updateSound(result);
     drawOverlay(result);
     renderChord(result);
     highlightLegend(result.left.degree);
   } catch (err) {
-    if (playing && sessionId === frameSessionId) {
-      void stop(`Hand tracking stopped: ${err.message}`);
-    }
+    if (session === frameSession) stop(`Hand tracking stopped: ${err.message}`);
     return;
-  } finally {
-    if (frameRequest === request) frameRequest = null;
   }
-  if (playing && sessionId === frameSessionId) {
-    requestAnimationFrame(() => tick(frameSessionId));
-  }
+  requestAnimationFrame(() => tick(frameSession));
 }
 
+// plays what changed and writes it down for the replay
 function updateSound(result) {
-  const { degree, notes } = result.left;
-
+  const at = (performance.now() - sessionStartedAt) / 1000;
+  const { degree, chord, notes } = result.left;
   if (degree !== soundingDegree) {
     if (degree === null) {
       piano.stop();
     } else {
       piano.playChord(notes);
     }
-
     soundingDegree = degree;
+    session.events.push({ at, kind: "chord", chord, notes });
   }
 
   const note = result.right?.note ?? null;
-
-  if (note !== soundingNote) {
-    if (soundingNote !== null) {
-      melody.triggerRelease(Tone.now());
-    }
-
-    if (note !== null) {
-      melody.triggerAttack(note, Tone.now(), 0.6);
-    }
-
-    soundingNote = note;
+  if (note !== piano.melodyNote) {
+    piano.playNote(note);
+    session.events.push({ at, kind: "melody", note });
   }
 }
 

@@ -1,5 +1,6 @@
-"""ML client API. The web app sends camera frames here; this finds the hands,
-works out the chord, and saves an event to MongoDB whenever it changes.
+"""ML client API. The web app sends camera frames here; this finds the hands and
+works out the chord and melody note. Nothing is stored: each session only keeps
+its pose tracker in memory, and the browser keeps the session history.
 
 Routes:
 - POST /analyze       {session_id, image (base64 JPEG), key, scale, chord_hand}
@@ -8,12 +9,9 @@ Routes:
 """
 
 import base64
-import os
 import time
-from datetime import datetime, timezone
 
 from flask import Flask, jsonify, request
-from pymongo import MongoClient
 
 import hands
 import logic
@@ -21,17 +19,27 @@ import music
 
 STOP = {"degree": None, "chord": None, "notes": []}
 CHORD_HANDS = ("Left", "Right")
-
-
-def get_db():
-    """Connect to MongoDB with the settings from the environment."""
-    client = MongoClient(os.environ.get("MONGO_URI", "mongodb://localhost:27017"))
-    return client[os.environ.get("MONGO_DBNAME", "gesture_piano")]
+# a session nobody has sent a frame for in this long is dropped (tab closed
+# without saying goodbye), so trackers can't pile up on a long-running server
+SESSION_IDLE_MS = 5 * 60 * 1000
+MAX_SESSION_ID_LENGTH = 64
 
 
 def monotonic_ms():
     """Current time in ms. Only the differences matter, for the hold/dropout timers."""
     return time.monotonic() * 1000
+
+
+def read_session_id(data):
+    """The session_id from a request body. Raises ValueError if it's missing or odd."""
+    session_id = data.get("session_id")
+    if (
+        not isinstance(session_id, str)
+        or not session_id
+        or len(session_id) > MAX_SESSION_ID_LENGTH
+    ):
+        raise ValueError("session_id is required")
+    return session_id
 
 
 def read_frame(data):
@@ -41,22 +49,23 @@ def read_frame(data):
     that plays chords, "Left" (the default) or "Right".
     Raises ValueError with a message for the response if something is wrong.
     """
-    session_id = data.get("session_id")
+    session_id = read_session_id(data)
     image = data.get("image")
     key = data.get("key", "C")
     scale = data.get("scale", "major")
     chord_hand = data.get("chord_hand", "Left")
-    if not session_id or not image:
-        raise ValueError("session_id and image are required")
+    if not isinstance(image, str) or not image:
+        raise ValueError("image is required")
     if key not in music.KEYS or scale not in music.SCALE_STEPS:
         raise ValueError("unknown key or scale")
     if chord_hand not in CHORD_HANDS:
         raise ValueError("chord_hand must be Left or Right")
+    # binascii.Error is a ValueError, so bad base64 becomes a 400 too
     jpeg = base64.b64decode(image, validate=True)
     return session_id, jpeg, key, scale, chord_hand
 
 
-def left_hand_result(tracker, key, scale):
+def chord_result(tracker, key, scale):
     """The "left" part of the response (the chord hand), for whatever the
     tracker says is playing."""
     if tracker.degree is None:
@@ -75,27 +84,21 @@ def find_hand(found, label):
     return next((h for h in found if h["label"] == label), None)
 
 
-def create_app(db=None, clock=monotonic_ms):
-    """Build the Flask app. Tests pass in a mongomock db and a fake clock."""
+def create_app(clock=monotonic_ms):
+    """Build the Flask app. Tests pass in a fake clock."""
     app = Flask(__name__)
-    events = (db if db is not None else get_db())["events"]
-    sessions = {}  # session_id -> {"tracker": PoseTracker, "saved": last saved degree}
+    sessions = {}  # session_id -> {"tracker": PoseTracker, "seen": last frame time}
 
-    def save_event(session_id, left):
-        """Save a chord change, or a stop when the music goes silent."""
-        events.insert_one(
-            {
-                "session_id": session_id,
-                "t": datetime.now(timezone.utc),
-                # "left" means the chord hand, whichever hand the player picked;
-                # the History page reads chord events by this value
-                "hand": "left",
-                "type": "stop" if left["degree"] is None else "chord",
-                "degree": left["degree"],
-                "name": left["chord"],
-                "notes": left["notes"],
-            }
-        )
+    def track(session_id, fingers):
+        """Feed one frame to the session's tracker, dropping idle sessions first."""
+        now = clock()
+        idle = [sid for sid, s in sessions.items() if now - s["seen"] > SESSION_IDLE_MS]
+        for sid in idle:
+            del sessions[sid]
+        state = sessions.setdefault(session_id, {"tracker": logic.PoseTracker()})
+        state["seen"] = now
+        state["tracker"].update(fingers, now)
+        return state["tracker"]
 
     @app.post("/analyze")
     def analyze():
@@ -114,16 +117,7 @@ def create_app(db=None, clock=monotonic_ms):
             logic.fingers_up(chord_points["points"], aspect) if chord_points else None
         )
 
-        if session_id not in sessions:
-            sessions[session_id] = {"tracker": logic.PoseTracker(), "saved": None}
-        state = sessions[session_id]
-        state["tracker"].update(fingers, clock())
-        left = left_hand_result(state["tracker"], key, scale)
-
-        if left["degree"] != state["saved"]:
-            save_event(session_id, left)
-            state["saved"] = left["degree"]
-
+        tracker = track(session_id, fingers)
         melody_points = find_hand(found, melody_hand)
         right = logic.detect_right_hand(
             melody_points["points"] if melody_points else None,
@@ -136,21 +130,21 @@ def create_app(db=None, clock=monotonic_ms):
         return jsonify(
             hand_found=chord_points is not None,
             fingers=fingers,
-            left=left,
+            left=chord_result(tracker, key, scale),
             right=right,
             hands=found,
+            dropouts=tracker.dropouts,
         )
 
     @app.post("/session/stop")
     def stop_session():
-        """End a session: save a final stop and return the dropout count."""
-        session_id = (request.get_json(silent=True) or {}).get("session_id")
+        """End a session: forget its tracker and return the dropout count."""
+        try:
+            session_id = read_session_id(request.get_json(silent=True) or {})
+        except ValueError as err:
+            return jsonify(error=str(err)), 400
         state = sessions.pop(session_id, None)
-        if state is None:
-            return jsonify(dropouts=0)
-        if state["saved"] is not None:
-            save_event(session_id, STOP)
-        return jsonify(dropouts=state["tracker"].dropouts)
+        return jsonify(dropouts=state["tracker"].dropouts if state else 0)
 
     @app.get("/health")
     def health():

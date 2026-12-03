@@ -2,7 +2,6 @@
 
 # pylint: disable=redefined-outer-name
 
-import mongomock
 import pytest
 
 from app import create_app
@@ -41,18 +40,12 @@ def make_hand():
 
 
 @pytest.fixture
-def db():
-    """An in-memory database."""
-    return mongomock.MongoClient()["test"]
-
-
-@pytest.fixture
 def clock():
     """A fake clock starting at 0 ms."""
     return FakeClock()
 
 
 @pytest.fixture
-def app(db, clock):
-    """The app wired to the fake db and clock. pytest-flask builds `client` from this."""
-    return create_app(db=db, clock=clock)
+def app(clock):
+    """The app wired to the fake clock. pytest-flask builds `client` from this."""
+    return create_app(clock=clock)

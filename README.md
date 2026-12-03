@@ -1,7 +1,7 @@
 # Gesture Piano
 
-[![ML client CI](https://github.com/software-students-fall2026/containerized-app-exercise-mini-pekka/actions/workflows/ml-client.yml/badge.svg)](https://github.com/software-students-fall2026/containerized-app-exercise-mini-pekka/actions/workflows/ml-client.yml)
-[![Web app CI](https://github.com/software-students-fall2026/containerized-app-exercise-mini-pekka/actions/workflows/web-app.yml/badge.svg)](https://github.com/software-students-fall2026/containerized-app-exercise-mini-pekka/actions/workflows/web-app.yml)
+[![ML client CI](https://github.com/alissawu/gesturemusic/actions/workflows/ml-client.yml/badge.svg)](https://github.com/alissawu/gesturemusic/actions/workflows/ml-client.yml)
+[![Web app CI](https://github.com/alissawu/gesturemusic/actions/workflows/web-app.yml/badge.svg)](https://github.com/alissawu/gesturemusic/actions/workflows/web-app.yml)
 
 Gesture Piano is a browser-based musical instrument that turns webcam-tracked hand gestures into chords and melody notes. The browser captures camera frames, a Python machine-learning service analyzes hand landmarks with [MediaPipe Hand Landmarker](https://ai.google.dev/edge/mediapipe/solutions/vision/hand_landmarker) and OpenCV, and the browser plays the resulting chords and melody notes using Tone.js. Sessions and musical events are stored in MongoDB and displayed in a history dashboard.
 
@@ -107,11 +107,11 @@ The ML client depends on MediaPipe and OpenCV, so native installation can vary b
 
 ### Setup and start
 
-1. Clone the team repository and enter its root directory:
+1. Clone the repository and enter its root directory:
 
    ```shell
-   git clone https://github.com/software-students-fall2026/containerized-app-exercise-mini-pekka.git
-   cd containerized-app-exercise-mini-pekka
+   git clone https://github.com/alissawu/gesturemusic.git
+   cd gesturemusic
    ```
 
 2. Copy `env.example` to `.env`.
@@ -176,8 +176,6 @@ The Compose services read the root `.env` file. `.env` is ignored by Git; commit
 
 The example username and password are for local development only. If you change them, update `MONGO_URI` to match. MongoDB applies its initialization credentials when its data directory is first created; changing credentials for an existing volume may require a deliberate database reset. Resetting with `docker compose down -v` deletes saved data.
 
-By the due date, provide course admins the actual values for `MONGO_INITDB_ROOT_USERNAME`, `MONGO_INITDB_ROOT_PASSWORD`, `MONGO_URI`, `MONGO_DBNAME`, and `ML_CLIENT_URL` through the instructor-approved private channel. Keep real credentials out of the repository and use dummy values in `env.example`; confirm with the team that the configuration has been delivered.
-
 ## Database and starter data
 
 The `sessions` collection stores the session ID, UTC start time, nullable end time, selected key and scale, and dropout count. The `events` collection stores musical changes, including chord and stop events, with their session ID and timestamp. The ML client records events; the web app manages sessions and reads the stored information for history.
@@ -221,7 +219,7 @@ pipenv run black --check .
 pipenv run pylint *.py tests/*.py
 ```
 
-The coverage commands measure the named production modules rather than test files and enforce the assignment's 80% minimum for each subsystem. The tests use fakes and an in-memory MongoDB implementation where appropriate; they do not require a webcam, a running database, or a live ML service.
+The coverage commands measure the named production modules rather than test files and enforce an 80% minimum for each subsystem. The tests use fakes and an in-memory MongoDB implementation where appropriate; they do not require a webcam, a running database, or a live ML service.
 
 ## Continuous integration
 

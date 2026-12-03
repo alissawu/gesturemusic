@@ -5,8 +5,6 @@ name = "pypi"
 
 [packages]
 flask = "*"
-pymongo = "*"
-python-dotenv = "*"
 mediapipe = "*"
 numpy = "*"
 
@@ -14,7 +12,6 @@ numpy = "*"
 pytest = "*"
 pytest-cov = "*"
 pytest-flask = "*"
-mongomock = "*"
 pylint = "*"
 black = "*"
 

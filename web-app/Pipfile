@@ -5,15 +5,12 @@ name = "pypi"
 
 [packages]
 flask = "*"
-pymongo = "*"
-python-dotenv = "*"
 requests = "*"
 
 [dev-packages]
 pytest = "*"
 pytest-cov = "*"
 pytest-flask = "*"
-mongomock = "*"
 pylint = "*"
 black = "*"
 

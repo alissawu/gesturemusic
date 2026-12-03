@@ -1,4 +1,5 @@
-// Plays chords with Tone.js (loaded by the page). Session replay can reuse this.
+// Plays chords and melody notes with Tone.js (loaded by the page). The play
+// page and the history replay both use this.
 // piano samples, every few notes; Tone.Sampler fills in the ones between
 // sound settings slightly inspired by strudel 
 const SAMPLE_NOTES = [
@@ -37,17 +38,24 @@ export class Piano {
         envelope: { attack: 0.005, decay: 1.2, sustain: 0.2, release: 1.2 },
       }).connect(reverb),
     };
+    const melody = new Tone.Synth({
+      oscillator: { type: "triangle" },
+      envelope: { attack: 0.02, decay: 0.2, sustain: 0.5, release: 0.2 },
+    }).toDestination();
+    melody.volume.value = -12;
     await Promise.all([Tone.loaded(), reverb.ready]);
-    return new Piano(voices, volume, reverb);
+    return new Piano(voices, melody, volume, reverb);
   }
 
-  constructor(voices, volume, reverb) {
+  constructor(voices, melody, volume, reverb) {
     this.voices = voices;
+    this.melody = melody;
     this.volume = volume;
     this.reverb = reverb;
     this.current = "piano";
     this.held = [];
     this.bass = true;
+    this.melodyNote = null;
   }
 
   setInstrument(name) {
@@ -86,5 +94,21 @@ export class Piano {
       this.voices[this.current].triggerRelease(this.held, Tone.now());
     }
     this.held = [];
+  }
+
+  // plays one melody note (e.g. "G4") over the chords; null silences the melody
+  playNote(note) {
+    if (note === this.melodyNote) return;
+    if (note === null) {
+      this.melody.triggerRelease(Tone.now());
+    } else {
+      this.melody.triggerAttack(note, Tone.now(), 0.6);
+    }
+    this.melodyNote = note;
+  }
+
+  silence() {
+    this.stop();
+    this.playNote(null);
   }
 }
